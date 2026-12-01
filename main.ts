@@ -83,6 +83,7 @@ let lastSellSeq = -1_000_000;
 let lastCoreExitSeq = -1_000_000;
 let peakEquity = 0n;
 let trades = 0;
+let lastBarT = -1;
 let idCounter = 1;
 const seenFills = new Set<string>();
 
@@ -95,10 +96,10 @@ function unrealBps(value: bigint, cost: bigint): number {
   return ((Number(value) - Number(cost)) / Number(cost)) * 10_000;
 }
 
-// Validate one CBBTC bar from the batch. Returns its close as a bigint, or
+// Validate one CBBTC bar from the batch. Returns its close and time, or
 // null when the bar is missing or corrupt (zero/negative price, high below
 // the open/close, low above the open/close, non-integer strings).
-function validClose(batch: Batch): bigint | null {
+function validBar(batch: Batch): { close: bigint; t: number } | null {
   if (!batch || !Array.isArray(batch.bars)) return null;
   let bar = null;
   for (const b of batch.bars) {
@@ -108,6 +109,7 @@ function validClose(batch: Batch): bigint | null {
     }
   }
   if (bar === null) return null;
+  if (typeof bar.t !== 'number' || !Number.isSafeInteger(bar.t) || bar.t < 0) return null;
   let o: bigint;
   let h: bigint;
   let l: bigint;
@@ -122,7 +124,7 @@ function validClose(batch: Batch): bigint | null {
   }
   if (o <= 0n || h <= 0n || l <= 0n || c <= 0n) return null;
   if (h < o || h < c || l > o || l > c) return null;
-  return c;
+  return { close: c, t: bar.t };
 }
 
 function trailingReturn(now: number, back: number): number {
@@ -201,9 +203,14 @@ await runBars({
     }
 
     // Validate the bar before it can move any indicator or decision.
-    const closeBig = validClose(batch);
-    if (closeBig === null) return [];
-    const close = Number(closeBig);
+    // GUARD G1: a duplicate or out-of-order bar time is never fed to the
+    // indicators (bars arrive strictly ascending; anything else is corrupt
+    // input, and re-processing it would double-count one minute).
+    const checked = validBar(batch);
+    if (checked === null) return [];
+    if (checked.t <= lastBarT) return [];
+    lastBarT = checked.t;
+    const close = Number(checked.close);
 
     // Track peak equity for the drawdown guard.
     if (state.equity > peakEquity) peakEquity = state.equity;
@@ -222,7 +229,6 @@ await runBars({
     if (closes.length < 121) return [];
 
     const r10 = trailingReturn(close, 10);
-    const r30 = trailingReturn(close, 30);
     const r60 = trailingReturn(close, 60);
     const r120 = trailingReturn(close, 120);
     const eff60 = efficiency60(close);
@@ -288,10 +294,15 @@ await runBars({
       }
     } else {
       // Build the core in $200 slices while the multi-hour trend holds.
+      // GUARD G3a: the core target is tracked on COST basis (coreCost), not
+      // mark-to-market value — otherwise every small dip below the target
+      // value would trigger a sub-minimum top-up order the harness rejects
+      // (below_min_notional). A slice is sent only if it is at least the
+      // minimum notional and within cash.
       const r120Min = deficit >= 8 ? CORE_ENTRY_R120_RELAXED_BPS : CORE_ENTRY_R120_BPS;
       const effMin = deficit >= 8 ? CORE_ENTRY_EFF60_RELAXED : CORE_ENTRY_EFF60;
       if (
-        coreVal < CORE_TARGET &&
+        coreCost < CORE_TARGET &&
         regimeUp &&
         r120 >= r120Min &&
         r60 >= CORE_ENTRY_R60_BPS &&
@@ -300,18 +311,24 @@ await runBars({
         dd <= 0.05
       ) {
         let amt = CORE_SLICE;
-        const room = CORE_TARGET - coreVal;
+        const room = CORE_TARGET - coreCost;
         if (amt > room) amt = room;
         if (amt > state.cash) amt = state.cash;
-        orders.push({ side: 'buy', client_id: nextId('c'), symbol: SYMBOL, notional_quote_units: amt.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
+        if (amt >= MIN_NOTIONAL) {
+          orders.push({ side: 'buy', client_id: nextId('c'), symbol: SYMBOL, notional_quote_units: amt.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
+        }
       }
       // Satellite exit first, then (else) satellite entry.
+      // GUARD G3b: a standalone partial sell below the minimum notional is
+      // never sent (the harness rejects it); the exit is retried next bar.
+      // A sell that empties the whole position is always allowed.
       if (
         satQty > 0n &&
         (satUnreal >= pTp ||
           satUnreal <= -pSl ||
           (pRegime && !regimeUp) ||
-          (satOpenSeq >= 0 && state.seq - satOpenSeq >= pHold))
+          (satOpenSeq >= 0 && state.seq - satOpenSeq >= pHold)) &&
+        (satVal >= MIN_NOTIONAL || totalQty === satQty)
       ) {
         orders.push({ side: 'sell', client_id: nextId('y'), symbol: SYMBOL, qty: satQty.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
       } else if (
@@ -322,15 +339,20 @@ await runBars({
           (deficit >= 6 && elapsed >= 100) ||
           (deficit >= 4 && elapsed >= 180)) &&
         state.seq - lastSellSeq >= pCd &&
+        dd <= 0.05 &&
         (coreQty > 0n || (deficit >= 5 && elapsed >= 60))
       ) {
+        // GUARD G3c: never buy below the minimum notional or beyond cash.
         let amt = SAT_SLICE;
         if (amt > state.cash) amt = state.cash;
-        orders.push({ side: 'buy', client_id: nextId('s'), symbol: SYMBOL, notional_quote_units: amt.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
+        if (amt >= MIN_NOTIONAL) {
+          orders.push({ side: 'buy', client_id: nextId('s'), symbol: SYMBOL, notional_quote_units: amt.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
+        }
       }
     }
-    // Unused here by design (kept for the risk-guard pass): r30.
-    void r30;
+    // GUARD G3d: hard cap on orders per reply (protocol allows 16; this
+    // bot never needs more than 2 by construction).
+    if (orders.length > 16) orders.length = 16;
     return orders;
   },
 });
